@@ -16,6 +16,8 @@ import logging
 import vt
 import typing
 
+_logger = logging.getLogger(__name__)
+
 
 async def consume_vt_iterator(
     vt_client: vt.Client, endpoint: str, params: dict | None = None, limit: int = 10):
@@ -92,9 +94,15 @@ async def fetch_object_relationships(
     params: dict[str, typing.Any] | None = None,
     descriptors_only: bool = True,
     limit: int = 10):
-  """Fetches the given relationships descriptors from the given object."""
+  """Fetches the given relationships descriptors from the given object.
+
+  Returns a dict mapping each relationship name to a list of object dicts, or
+  `{"error": ...}` when VirusTotal returns a `vt.error.APIError`.
+  """
   # If true, returns descriptors instead of full objects.
   descriptors = '/relationship' if descriptors_only else ''
+  # Materialize once so single-pass iterators are not exhausted before zip().
+  relationship_names = list(relationships)
   # Each relationship is fetched on its own, and an API error is reported in
   # its place, like fetch_object does. Under a TaskGroup one failed request
   # cancelled the others and surfaced only as "unhandled errors in a
@@ -105,17 +113,22 @@ async def fetch_object_relationships(
               vt_client,
               f"/{resource_collection_type}/{resource_id}"
               f"{descriptors}/{rel_name}", params=params, limit=limit)
-          for rel_name in relationships
+          for rel_name in relationship_names
       ),
       return_exceptions=True,
   )
 
   data = {}
-  for name, items in zip(relationships, results):
+  for name, items in zip(relationship_names, results, strict=True):
     if isinstance(items, vt.error.APIError):
-      logging.warning(
-          f"VirusTotal API Error fetching {name} of {resource_collection_type}"
-          f" {resource_id}: {items.code} - {items.message}")
+      _logger.warning(
+          "VirusTotal API Error fetching %s of %s %s: %s - %s",
+          name,
+          resource_collection_type,
+          resource_id,
+          items.code,
+          items.message,
+      )
       data[name] = {"error": f"VirusTotal API Error: {items.code} - {items.message}"}
       continue
     if isinstance(items, BaseException):

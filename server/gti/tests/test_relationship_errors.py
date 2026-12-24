@@ -15,6 +15,7 @@
 dict, like fetch_object does, instead of "unhandled errors in a TaskGroup"."""
 
 import json
+import logging
 from unittest.mock import MagicMock
 
 import aiohttp
@@ -64,6 +65,11 @@ RELATIONSHIP_TOOLS = [
         {"ruleset_id": "relerr-ruleset", "relationship_name": "hunting_notification_files"},
         "/api/v3/intelligence/hunting_rulesets/relerr-ruleset/relationship/hunting_notification_files",
     ),
+    (
+        "get_threat_profile_recommendations",
+        {"profile_id": "relerr-profile"},
+        "/api/v3/threat_profiles/relerr-profile/relationship/recommendations",
+    ),
 ]
 
 
@@ -87,10 +93,11 @@ async def test_relationship_api_error_is_returned_as_error_dict(
   async with client_session(server._mcp_server) as client:
     result = await client.call_tool(tool_name, arguments=arguments)
 
+  expected = {"error": f"VirusTotal API Error: {code} - {message}"}
   assert isinstance(result, mcp.types.CallToolResult)
   assert result.isError is False
-  payload = json.loads(result.content[0].text)
-  assert payload == {"error": f"VirusTotal API Error: {code} - {message}"}
+  assert result.structuredContent == {"result": expected}
+  assert json.loads(result.content[0].text) == expected
   assert "TaskGroup" not in result.content[0].text
 
 
@@ -119,7 +126,7 @@ def _obj(obj_id: str) -> vt.Object:
 
 
 @pytest.mark.asyncio
-async def test_one_failed_relationship_keeps_the_others():
+async def test_one_failed_relationship_keeps_the_others(caplog):
   client = _client_with_results(
       {
           "resolutions": [_obj("a.example.com")],
@@ -127,12 +134,38 @@ async def test_one_failed_relationship_keeps_the_others():
       }
   )
 
-  data = await utils.fetch_object_relationships(
-      client, "domains", "example.com", ["resolutions", "subdomains"]
-  )
+  with caplog.at_level(logging.WARNING, logger="gti_mcp.utils"):
+    data = await utils.fetch_object_relationships(
+        client, "domains", "example.com", ["resolutions", "subdomains"]
+    )
 
   assert [o["id"] for o in data["resolutions"]] == ["a.example.com"]
   assert data["subdomains"] == {"error": "VirusTotal API Error: ForbiddenError - Not allowed"}
+  assert any(
+      rec.name == "gti_mcp.utils"
+      and "VirusTotal API Error fetching subdomains of domains example.com: "
+      "ForbiddenError - Not allowed" in rec.getMessage()
+      for rec in caplog.records
+  )
+
+
+@pytest.mark.asyncio
+async def test_single_pass_iterator_relationships_not_dropped():
+  client = _client_with_results(
+      {
+          "resolutions": [_obj("a.example.com")],
+          "subdomains": vt.error.APIError("NotFoundError", "Missing"),
+      }
+  )
+
+  data = await utils.fetch_object_relationships(
+      client, "domains", "example.com", (r for r in ("resolutions", "subdomains"))
+  )
+
+  assert [o["id"] for o in data["resolutions"]] == ["a.example.com"]
+  assert data["subdomains"] == {
+      "error": "VirusTotal API Error: NotFoundError - Missing"
+  }
 
 
 @pytest.mark.asyncio
